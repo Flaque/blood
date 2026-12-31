@@ -564,8 +564,52 @@ static int check_issuer_ca(X509 *cert) {
     return X509_V_OK;
 }
 
-/* Requires strict DER peer Certificate framing and basicConstraints CA:TRUE on issuers
- * (depth >= 1), recording failure code and depth. Never turns failed preverify_ok into success. */
+/* Returns X509_V_OK iff cert matches pkg/tls peer policy, which AWS-LC's verifier does not apply:
+ * a signatureAlgorithm x509_read takes for X509Role.Peer (no SHA-1; AWS-LC itself limits
+ * RSASSA-PSS to SHA-256/384/512) and, for RSA keys, rsa_modulus_ok's 2048..=8192 bits. */
+static int check_peer_strength(X509 *cert, int depth) {
+    if (cert == NULL) return X509_V_ERR_INVALID_EXTENSION;
+    switch (X509_get_signature_nid(cert)) {
+        case NID_sha256WithRSAEncryption:
+        case NID_sha384WithRSAEncryption:
+        case NID_sha512WithRSAEncryption:
+        case NID_rsassaPss:
+        case NID_ecdsa_with_SHA256:
+        case NID_ecdsa_with_SHA384:
+        case NID_ecdsa_with_SHA512:
+        case NID_ED25519:
+            break;
+        default:
+            return X509_V_ERR_CA_MD_TOO_WEAK;
+    }
+    EVP_PKEY *pkey = X509_get0_pubkey(cert);
+    if (pkey == NULL) return X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY;
+    int id = EVP_PKEY_id(pkey);
+    if (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS) {
+        int bits = EVP_PKEY_bits(pkey);
+        if (bits < 2048 || bits > 8192) {
+            return (depth == 0) ? X509_V_ERR_EE_KEY_TOO_SMALL : X509_V_ERR_CA_KEY_TOO_SMALL;
+        }
+    }
+    return X509_V_OK;
+}
+
+/* Whether cert is one of the anchors add_anchor put in the verifying store. */
+static int is_store_anchor(X509_STORE_CTX *xctx, X509 *cert) {
+    X509_STORE *store = X509_STORE_CTX_get0_store(xctx);
+    STACK_OF(X509_OBJECT) *objs = (store != NULL) ? X509_STORE_get0_objects(store) : NULL;
+    if (objs == NULL || cert == NULL) return 0;
+    for (size_t i = 0u; i < (size_t)sk_X509_OBJECT_num(objs); i++) {
+        X509 *anchor = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objs, i));
+        if (anchor != NULL && X509_cmp(anchor, cert) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Requires strict DER peer Certificate framing, basicConstraints CA:TRUE on issuers (depth >= 1),
+ * and check_peer_strength on the leaf (pinned or not, as pkg/tls) and on every issuer that is
+ * neither the chain's top nor a trust anchor, recording failure code and depth. Never turns failed
+ * preverify_ok into success. */
 static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
     if (xctx == NULL) return 0;
     int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
@@ -584,6 +628,18 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
         if (verr != X509_V_OK) {
             X509_STORE_CTX_set_error(xctx, verr);
             preverify_ok = 0;
+        }
+    }
+    if (preverify_ok) {
+        STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(xctx);
+        int top = (chain != NULL) ? (int)sk_X509_num(chain) - 1 : INT_MAX;
+        X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+        if (depth == 0 || (depth < top && !is_store_anchor(xctx, cert))) {
+            int verr = check_peer_strength(cert, depth);
+            if (verr != X509_V_OK) {
+                X509_STORE_CTX_set_error(xctx, verr);
+                preverify_ok = 0;
+            }
         }
     }
     if (!preverify_ok) {

@@ -91,6 +91,12 @@
 //   blinding). Update downstream `Dep` / `Grant` entries for `crypto.awslc` to
 //   include `caps: [.Random]`; `crypto.awslc.Live` does not add
 //   `std.sys.Random` to `needs`.
+// - `tls.awslc.Live` clients now refuse, like `tls.Unaudited`, a server chain
+//   whose leaf or intermediate is signed with SHA-1 (or any algorithm outside
+//   RSA/RSASSA-PSS/ECDSA with SHA-256/384/512 and Ed25519;
+//   `CertError.UnsupportedSignature`) or carries an RSA key outside
+//   2048..=8192 bits (`CertError.UnsupportedKey`). A trust anchor's own SHA-1
+//   signature is still accepted. Reissue such server certificates.
 
 Migration {
     schema_version: 1

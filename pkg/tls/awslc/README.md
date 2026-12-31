@@ -90,6 +90,12 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   unsent bytes discarded and no fatal alert, or `CertError.ExtendedKeyUsage` when its `keyUsage`
   lacks `digitalSignature`), and validates against `open_client`'s `now` timestamp (floored to whole
   Unix seconds).
+- **Peer certificate strength, as `tls.Unaudited`:** AWS-LC's verifier accepts SHA-1 signatures
+  and short RSA keys, so the verify callback refuses, on every verified-chain certificate but trust
+  anchors above the leaf (a pinned leaf is checked), a signature algorithm outside RSA PKCS#1 v1.5 /
+  RSASSA-PSS / ECDSA with SHA-256/384/512 and Ed25519 (`CertError.UnsupportedSignature`) and an
+  RSA key outside 2048..=8192 bits (`CertError.UnsupportedKey`), at that certificate's depth and
+  before the client `Finished` is sent. An anchor's own SHA-1 signature stays accepted.
 - **`TrustStore` deny-set check:** when `roots.has_denied()` is true, `step` checks every
   certificate in `SSL_get0_verified_chain` (leaf through anchor) with `TrustStore.is_denied` before
   draining the outbound BIO. On a match, unsent bytes (including the client `Finished` flight) are
